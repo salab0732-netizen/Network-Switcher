@@ -38,11 +38,13 @@ jobs:
         run: echo "v=$(grep -oP '^VERSION = "\K[^"]+' netswitch.py)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        continue-on-error: true   # a full Actions storage quota must not fail the build
         with:
           name: NetworkSwitcher-v${{ steps.ver.outputs.v }}
           path: dist/NetworkSwitcher.exe
 
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,3 +54,15 @@ jobs:
             gh release create "$TAG" --title "Network Switcher $TAG" \
               --notes "Windows build. Download NetworkSwitcher.exe and run it (asks for admin rights)."
           gh release upload "$TAG" dist/NetworkSwitcher.exe --clobber
+
+      # على فرع غير main: ضع نسخة تجريبية على الفرع نفسه لتحميلها، بلا إصدار رسمي
+      - name: Publish test build to branch
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          cp dist/NetworkSwitcher.exe "dist/NetworkSwitcher-test.exe"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f "dist/NetworkSwitcher-test.exe"
+          git commit -m "test build from ${GITHUB_SHA::7} [skip ci]" || { echo "no change"; exit 0; }
+          git push origin "HEAD:${GITHUB_REF_NAME}"

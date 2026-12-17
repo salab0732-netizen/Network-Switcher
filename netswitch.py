@@ -28,6 +28,7 @@ import platform
 import threading
 import subprocess
 import base64
+import ipaddress
 import pathlib
 import datetime
 
@@ -41,7 +42,7 @@ except ImportError:  # Pillow غير مثبّتة: الواجهة تعمل بد�
     HAS_PIL = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.2"
+VERSION = "8.3"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -237,6 +238,9 @@ foreach($i in @($c.enable)){ if($i -gt 0){
     if($ok){ break }; Start-Sleep -Milliseconds 500 }
 } }
 function SetM($i,$m){ if($i -gt 0){ foreach($af in 'IPv4','IPv6'){ Set-NetIPInterface -InterfaceIndex $i -AddressFamily $af -InterfaceMetric $m } } }
+# أولوية المسار الافتراضي للمحوّل الفائز = 0، فالاختيار يعتمد أولوية المحوّل وحدها
+# (ويندوز يجمع أولوية المحوّل + أولوية المسار؛ مسار بأولوية عالية كان يُفشل التبديل)
+function PinRoute($i){ if($i -gt 0){ foreach($r in @(Get-NetRoute -InterfaceIndex $i -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue)){ Set-NetRoute -InputObject $r -RouteMetric 0 -Confirm:$false -ErrorAction SilentlyContinue } } }
 # 1) تنظيف ما أضافه البرنامج سابقاً فقط
 foreach($r in @($c.remove)){ if($r){ Remove-NetRoute -DestinationPrefix $r.prefix -InterfaceIndex $r.ifIndex -NextHop $r.nexthop -PolicyStore ActiveStore -Confirm:$false } }
 Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'NetSwitch' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }
@@ -244,8 +248,8 @@ $added=@(); $errs=@()
 # 2) الأولويات — لا تعطيل لأي محوّل
 switch($c.mode){
   'reset'    { foreach($i in @($c.inet,$c.intra)){ if($i -gt 0){ foreach($af in 'IPv4','IPv6'){ Set-NetIPInterface -InterfaceIndex $i -AddressFamily $af -AutomaticMetric Enabled } } } }
-  'intranet' { SetM $c.intra 5; SetM $c.inet 500 }
-  default    { SetM $c.inet 5;  SetM $c.intra 500 }
+  'intranet' { SetM $c.intra 5; SetM $c.inet 500; PinRoute $c.intra }
+  default    { SetM $c.inet 5;  SetM $c.intra 500; PinRoute $c.inet }
 }
 # 3) الوضع المزدوج: مسارات مؤقتة (ActiveStore) للشبكة الداخلية
 if($c.mode -eq 'hybrid'){
@@ -1064,6 +1068,19 @@ class App(ctk.CTk):
         self.card_intra.update_from(na, na is not None and best == na["index"])
 
     # ── التبديل ─────────────────────────────────────────────────────────────
+    def _pick_internet(self):
+        """محوّل الإنترنت الفعّال: المحدَّد إن كان موصولاً، وإلا أي محوّل آخر
+        موصول له بوابة (ليس محوّل الشبكة الداخلية)، مع تفضيل الواي فاي. بلا ping
+        حتى لا تتجمّد الواجهة."""
+        cfg_a = self._adapter(self.cfg.get("internet_if"))
+        if cfg_a and cfg_a.get("up") and cfg_a.get("ip"):
+            return cfg_a
+        intra = self.cfg.get("intranet_if")
+        ups = [a for a in (self.snap or {}).get("adapters", [])
+               if a.get("up") and a.get("ip") and a.get("gw") and a["name"] != intra]
+        ups.sort(key=lambda a: 0 if a["is_wifi"] else 1)
+        return ups[0] if ups else cfg_a
+
     def request_mode(self, mode, force=False, quiet=False):
         if self.busy:
             return
@@ -1073,8 +1090,14 @@ class App(ctk.CTk):
         if not force and self.current_mode() == mode:
             self.ui(lambda: self.toast.show(f"{MODE_META[mode]['title']} مفعّل بالفعل", "info", 1800))
             return
-        ia = self._adapter(self.cfg.get("internet_if"))
+        ia = self._pick_internet()
         na = self._adapter(self.cfg.get("intranet_if"))
+        if ia and ia["name"] != self.cfg.get("internet_if"):
+            with _CFG_LOCK:
+                self.cfg["internet_if"] = ia["name"]
+            save_cfg(self.cfg)
+            if not quiet:
+                self.log_ui(f"مصدر الإنترنت النشط: {ia['name']}", "info")
         need = {"internet": [ia], "intranet": [na], "hybrid": [ia, na]}[mode]
         if any(a is None for a in need):
             self.notify("حدّد المحوّلات أولاً من صفحة الإعدادات", "warning")
@@ -1265,6 +1288,15 @@ class App(ctk.CTk):
         with _CFG_LOCK:
             self.cfg["internet_if"] = inet["name"] if inet else ""
             self.cfg["intranet_if"] = intra["name"] if intra else ""
+            # نطاق داخلي مشتقّ من شبكة الكابل نفسها، لا 10.0.0.0/8 الواسع الذي
+            # يبتلع شبكات الإنترنت (كشبكة الهاتف 10.x) ويكسر التوجيه المزدوج
+            if intra and intra.get("ip") and intra.get("prefix"):
+                try:
+                    net = ipaddress.ip_network(f"{intra['ip']}/{intra['prefix']}", strict=False)
+                    if not net.is_loopback and str(net) != "0.0.0.0/0":
+                        self.cfg["intranet_subnets"] = str(net)
+                except Exception:
+                    pass
         save_cfg(self.cfg)
         msg = f"الإنترنت: {self.cfg['internet_if'] or '—'}   •   الداخلية: {self.cfg['intranet_if'] or '—'}"
         if silent:
