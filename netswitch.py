@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.5"
+VERSION = "8.6"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -470,7 +470,7 @@ def is_admin():
 DEFAULT_CFG = {
     "internet_if": "",
     "intranet_if": "",
-    "intranet_subnets": "10.0.0.0/8, 172.16.0.0/12",
+    "intranet_subnets": "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
     "intranet_domain": "",
     "intranet_gw": "",
     "mode": "",
@@ -486,6 +486,13 @@ def load_cfg():
                 cfg.update(json.load(f))
     except Exception as e:
         log.error(f"config load: {e}")
+    # ترحيل: v8.5 كانت تضيّق النطاق إلى شبكة الكابل وحدها فتُخفي بقية الشبكة الداخلية
+    try:
+        subs = [x.strip() for x in str(cfg.get("intranet_subnets", "")).split(",") if x.strip()]
+        if len(subs) == 1 and ipaddress.ip_network(subs[0], strict=False).prefixlen >= 16:
+            cfg["intranet_subnets"] = DEFAULT_CFG["intranet_subnets"]
+    except Exception:
+        pass
     return cfg
 
 
@@ -1225,6 +1232,8 @@ class App(ctk.CTk):
             save_cfg(self.cfg)
             for e in res.get("errors", []):
                 self.log_ui(f"تنبيه: {e}", "warning")
+            if mode == "hybrid" and res.get("errors"):
+                self.notify("الوضع المزدوج: تعذّر إضافة مسار داخلي — " + str(res["errors"][0])[:90], "warning")
             dt = time.time() - t0
             if ok and not quiet:
                 self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث)", "success")
@@ -1359,15 +1368,6 @@ class App(ctk.CTk):
         with _CFG_LOCK:
             self.cfg["internet_if"] = inet["name"] if inet else ""
             self.cfg["intranet_if"] = intra["name"] if intra else ""
-            # نطاق داخلي مشتقّ من شبكة الكابل نفسها، لا 10.0.0.0/8 الواسع الذي
-            # يبتلع شبكات الإنترنت (كشبكة الهاتف 10.x) ويكسر التوجيه المزدوج
-            if intra and intra.get("ip") and intra.get("prefix"):
-                try:
-                    net = ipaddress.ip_network(f"{intra['ip']}/{intra['prefix']}", strict=False)
-                    if not net.is_loopback and str(net) != "0.0.0.0/0":
-                        self.cfg["intranet_subnets"] = str(net)
-                except Exception:
-                    pass
         save_cfg(self.cfg)
         msg = f"الإنترنت: {self.cfg['internet_if'] or '—'}   •   الداخلية: {self.cfg['intranet_if'] or '—'}"
         if silent:
