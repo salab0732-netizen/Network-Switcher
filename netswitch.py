@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.8"
+VERSION = "8.9"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -280,9 +280,18 @@ if($c.mode -eq 'intranet' -and $c.gw_route){
   }
 }
 Clear-DnsClientCache
-Start-Sleep -Milliseconds 300
+# ويندوز يحتاج لحظات ليُطبّق الأولويات: ننتظر حتى يستقر المسار (حتى ~5 ث) بدل قراءة حالة قديمة
+$want = if($c.mode -eq 'intranet'){ [int]$c.intra } else { [int]$c.inet }
+$best = 0
+for($t=0; $t -lt 17; $t++){
+  Start-Sleep -Milliseconds 300
+  $best = [int](Find-NetRoute -RemoteIPAddress 8.8.8.8 | Where-Object { $_.InterfaceIndex } | Select-Object -First 1).InterfaceIndex
+  if($want -le 0 -or $best -eq $want){ break }
+  if($t -eq 6){   # إعادة تطبيق مرة واحدة إن لم يستقر
+    switch($c.mode){ 'intranet' { SetM $c.intra 5; SetM $c.inet 500; PinRoute $c.intra } default { SetM $c.inet 5; SetM $c.intra 500; PinRoute $c.inet } }
+  }
+}
 $ist = "$((Get-NetAdapter -InterfaceIndex $c.intra).Status)"
-$best = (Find-NetRoute -RemoteIPAddress 8.8.8.8 | Where-Object { $_.InterfaceIndex } | Select-Object -First 1).InterfaceIndex
 [pscustomobject]@{ best=[int]$best; added=@($added); errors=@($errs); intra_status=$ist } | ConvertTo-Json -Compress -Depth 5
 """
 
