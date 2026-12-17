@@ -41,8 +41,15 @@ except ImportError:  # Pillow غير مثبّتة: الواجهة تعمل بد�
     Image = ImageDraw = None
     HAS_PIL = False
 
+try:
+    import pystray
+    HAS_TRAY = True
+except Exception:  # pystray غير متوفّرة: البرنامج يعمل بلا أيقونة شريط النظام
+    pystray = None
+    HAS_TRAY = False
+
 APP_NAME = "Network Switcher"
-VERSION = "8.3"
+VERSION = "8.4"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -692,11 +699,64 @@ class App(ctk.CTk):
         self.after(50, self._pump)
         self.after(200, self.refresh_now)
         self.after(self.POLL_MS, self._poll)
+        self._tray = None
+        self._tray_notified = False
+        if IS_WIN and HAS_TRAY and not DEMO:
+            self._setup_tray()  # عند النجاح: زر الإغلاق يُخفي للخلفية بدل الإنهاء
         if "--minimized" in sys.argv:
-            self.after(300, self.iconify)
+            self.after(300, self.withdraw if self._tray else self.iconify)
         self.log_ui(f"{APP_NAME} v{VERSION} — {'وضع تجريبي' if DEMO else 'Windows'}", "title")
         if not self.admin:
             self.log_ui("البرنامج يعمل بدون صلاحيات المدير — التبديل غير متاح.", "error")
+
+    # ── شريط النظام: تشغيل في الخلفية مع إمكانية الإيقاف ──────────────────────
+    def _setup_tray(self):
+        try:
+            try:
+                img = Image.open(resource_path("app.ico"))
+            except Exception:
+                img = Image.new("RGBA", (64, 64), (0, 217, 126, 255))
+            menu = pystray.Menu(
+                pystray.MenuItem("إظهار النافذة", lambda i, it: self.ui(self._show_window), default=True),
+                pystray.MenuItem("إيقاف البرنامج", lambda i, it: self.ui(self._quit_app)),
+            )
+            self._tray = pystray.Icon("NetworkSwitcher", img, f"{APP_NAME} — DTW ELBAYADH", menu)
+            threading.Thread(target=self._tray.run, daemon=True, name="tray").start()
+            self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
+        except Exception as e:
+            log.error(f"tray setup: {e}")
+            self._tray = None  # الفشل: يبقى زر الإغلاق على سلوكه الافتراضي (إنهاء)
+
+    def _hide_to_tray(self):
+        self.withdraw()
+        if not self._tray_notified:
+            self._tray_notified = True
+            try:
+                self._tray.notify("يعمل في الخلفية. من أيقونة شريط النظام: إظهار أو إيقاف.",
+                                  f"{APP_NAME}")
+            except Exception:
+                pass
+
+    def _show_window(self):
+        try:
+            self.deiconify()
+            self.state("normal")
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
+
+    def _quit_app(self):
+        try:
+            if self._tray:
+                self._tray.stop()
+        except Exception:
+            pass
+        self._tray = None
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
     # ── بناء الواجهة ────────────────────────────────────────────────────────
     def _build(self):

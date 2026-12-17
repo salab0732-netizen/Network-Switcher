@@ -30,7 +30,7 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --onefile --windowed --uac-admin
           --name NetworkSwitcher --icon app.ico --add-data "app.ico;."
-          --collect-data customtkinter netswitch.py
+          --collect-data customtkinter --collect-submodules pystray netswitch.py
 
       - name: Read version
         id: ver
