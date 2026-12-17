@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.5"
+VERSION = "8.9"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -280,9 +280,18 @@ if($c.mode -eq 'intranet' -and $c.gw_route){
   }
 }
 Clear-DnsClientCache
-Start-Sleep -Milliseconds 300
+# ويندوز يحتاج لحظات ليُطبّق الأولويات: ننتظر حتى يستقر المسار (حتى ~5 ث) بدل قراءة حالة قديمة
+$want = if($c.mode -eq 'intranet'){ [int]$c.intra } else { [int]$c.inet }
+$best = 0
+for($t=0; $t -lt 17; $t++){
+  Start-Sleep -Milliseconds 300
+  $best = [int](Find-NetRoute -RemoteIPAddress 8.8.8.8 | Where-Object { $_.InterfaceIndex } | Select-Object -First 1).InterfaceIndex
+  if($want -le 0 -or $best -eq $want){ break }
+  if($t -eq 6){   # إعادة تطبيق مرة واحدة إن لم يستقر
+    switch($c.mode){ 'intranet' { SetM $c.intra 5; SetM $c.inet 500; PinRoute $c.intra } default { SetM $c.inet 5; SetM $c.intra 500; PinRoute $c.inet } }
+  }
+}
 $ist = "$((Get-NetAdapter -InterfaceIndex $c.intra).Status)"
-$best = (Find-NetRoute -RemoteIPAddress 8.8.8.8 | Where-Object { $_.InterfaceIndex } | Select-Object -First 1).InterfaceIndex
 [pscustomobject]@{ best=[int]$best; added=@($added); errors=@($errs); intra_status=$ist } | ConvertTo-Json -Compress -Depth 5
 """
 
@@ -470,7 +479,7 @@ def is_admin():
 DEFAULT_CFG = {
     "internet_if": "",
     "intranet_if": "",
-    "intranet_subnets": "10.0.0.0/8, 172.16.0.0/12",
+    "intranet_subnets": "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
     "intranet_domain": "",
     "intranet_gw": "",
     "mode": "",
@@ -486,6 +495,13 @@ def load_cfg():
                 cfg.update(json.load(f))
     except Exception as e:
         log.error(f"config load: {e}")
+    # ترحيل: v8.5 كانت تضيّق النطاق إلى شبكة الكابل وحدها فتُخفي بقية الشبكة الداخلية
+    try:
+        subs = [x.strip() for x in str(cfg.get("intranet_subnets", "")).split(",") if x.strip()]
+        if len(subs) == 1 and ipaddress.ip_network(subs[0], strict=False).prefixlen >= 16:
+            cfg["intranet_subnets"] = DEFAULT_CFG["intranet_subnets"]
+    except Exception:
+        pass
     return cfg
 
 
@@ -702,7 +718,6 @@ class App(ctk.CTk):
         self._build()
         self.bind_all("<Control-Key-1>", lambda e: self.request_mode("internet"))
         self.bind_all("<Control-Key-2>", lambda e: self.request_mode("intranet"))
-        self.bind_all("<Control-Key-3>", lambda e: self.request_mode("hybrid"))
         self.bind_all("<F5>", lambda e: self.refresh_now())
         self.after(50, self._pump)
         self.after(200, self.refresh_now)
@@ -862,7 +877,7 @@ class App(ctk.CTk):
         row = ctk.CTkFrame(p, fg_color="transparent")
         row.grid(row=4, column=0, sticky="ew", padx=26)
         self.mode_cards = {}
-        for i, m in enumerate(["hybrid", "intranet", "internet"]):   # من اليمين: الإنترنت أولاً
+        for i, m in enumerate(["intranet", "internet"]):   # من اليمين: الإنترنت أولاً
             row.grid_columnconfigure(i, weight=1, uniform="m")
             mc = ModeCard(row, m, self.request_mode)
             mc.grid(row=0, column=i, sticky="nsew", padx=6)
@@ -879,7 +894,7 @@ class App(ctk.CTk):
         self.card_inet = AdapterCard(ar, "internet")
         self.card_inet.grid(row=0, column=1, sticky="nsew", padx=6)
 
-        ctk.CTkLabel(p, text="اختصارات:  Ctrl+1 الإنترنت   •   Ctrl+2 الداخلية   •   Ctrl+3 المزدوج   •   F5 تحديث",
+        ctk.CTkLabel(p, text="اختصارات:  Ctrl+1 الإنترنت   •   Ctrl+2 الداخلية   •   F5 تحديث",
                      font=F(10), text_color=C["faint"]).grid(row=7, column=0, sticky="e", padx=32, pady=(14, 0))
         return p
 
@@ -1079,8 +1094,8 @@ class App(ctk.CTk):
                     a["gw_manual"] = self.cfg.get("intranet_gw", "")
             self.ui(self._render)
             # بعد إعادة التشغيل تختفي مسارات الوضع المزدوج المؤقتة → إعادة تطبيقها بصمت
-            if first and self.cfg.get("mode") == "hybrid" and self.admin:
-                self.ui(lambda: self.request_mode("hybrid", force=True, quiet=True))
+            if first and self.cfg.get("mode") == "hybrid":   # الوضع المزدوج أُزيل
+                self.cfg["mode"] = ""
         finally:
             self._snap_lock.release()
 
@@ -1093,7 +1108,7 @@ class App(ctk.CTk):
         na = self._adapter(self.cfg.get("intranet_if"))
         saved = self.cfg.get("mode")
         if ia and best == ia["index"]:
-            return "hybrid" if saved == "hybrid" else "internet"
+            return "internet"
         if na and best == na["index"]:
             return "intranet"
         return None
@@ -1126,7 +1141,10 @@ class App(ctk.CTk):
         im, nm = self.snap.get("inet_ms", -1), self.snap.get("intra_ms", -1)
         self.lat_inet.set(f"● الإنترنت  {im} ms" if im >= 0 else "● الإنترنت  غير متاح",
                           C["ok"] if im >= 0 else C["err"])
-        if na and self.intra_gw(na):
+        if mode == "internet" and na:
+            # وضع الإنترنت: الشبكة الداخلية معزولة عمداً — نُظهرها متوقفة بالأحمر كما يُظهر العكس
+            self.lat_intra.set("● الداخلية  متوقفة", C["err"])
+        elif na and self.intra_gw(na):
             self.lat_intra.set(f"● الداخلية  {nm} ms" if nm >= 0 else "● الداخلية  غير متاحة",
                                C["ok"] if nm >= 0 else C["err"])
         else:
@@ -1166,21 +1184,14 @@ class App(ctk.CTk):
             save_cfg(self.cfg)
             if not quiet:
                 self.log_ui(f"مصدر الإنترنت النشط: {ia['name']}", "info")
-        need = {"internet": [ia], "intranet": [na], "hybrid": [ia, na]}[mode]
+        need = {"internet": [ia], "intranet": [na]}[mode]
         if any(a is None for a in need):
             self.notify("حدّد المحوّلات أولاً من صفحة الإعدادات", "warning")
             self.show_page("settings")
             return
         subnets = []
-        if mode == "hybrid":
-            subnets = [s.strip() for s in self.cfg.get("intranet_subnets", "").split(",") if s.strip()]
-            bad = [s for s in subnets if not _CIDR_RE.match(s)]
-            if bad or not subnets:
-                self.notify(f"نطاقات غير صالحة: {', '.join(bad) or '(فارغة)'}", "error")
-                self.show_page("settings")
-                return
         gw = self.intra_gw(na) if na else ""
-        if mode in ("intranet", "hybrid"):
+        if mode == "intranet":
             if (na.get("status") or "").lower() == "disconnected":
                 self.notify(f"كابل الشبكة الداخلية غير موصول ({na['name']})", "error")
                 return
@@ -1223,14 +1234,18 @@ class App(ctk.CTk):
             if ok:
                 self.cfg["mode"] = mode
             save_cfg(self.cfg)
+            if ok and self.snap:   # تحديث الواجهة فوراً دون انتظار فحص الشبكة
+                self.snap["best"] = res.get("best")
+                self.ui(self._render)
             for e in res.get("errors", []):
                 self.log_ui(f"تنبيه: {e}", "warning")
             dt = time.time() - t0
             if ok and not quiet:
-                self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث)", "success")
+                off = "الشبكة الداخلية" if mode == "internet" else "الإنترنت"
+                self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث) — {off} متوقفة", "warning")
             elif not ok:
                 ist = (res.get("intra_status") or "").lower()
-                if mode in ("intranet", "hybrid") and ist and ist != "up":
+                if mode == "intranet" and ist and ist != "up":
                     self.notify(f"محوّل الشبكة الداخلية غير متصل (الحالة: {res.get('intra_status')})", "error")
                 else:
                     self.notify("لم يتغيّر المسار — انسخ تقرير التشخيص من صفحة السجل", "error")
@@ -1359,15 +1374,6 @@ class App(ctk.CTk):
         with _CFG_LOCK:
             self.cfg["internet_if"] = inet["name"] if inet else ""
             self.cfg["intranet_if"] = intra["name"] if intra else ""
-            # نطاق داخلي مشتقّ من شبكة الكابل نفسها، لا 10.0.0.0/8 الواسع الذي
-            # يبتلع شبكات الإنترنت (كشبكة الهاتف 10.x) ويكسر التوجيه المزدوج
-            if intra and intra.get("ip") and intra.get("prefix"):
-                try:
-                    net = ipaddress.ip_network(f"{intra['ip']}/{intra['prefix']}", strict=False)
-                    if not net.is_loopback and str(net) != "0.0.0.0/0":
-                        self.cfg["intranet_subnets"] = str(net)
-                except Exception:
-                    pass
         save_cfg(self.cfg)
         msg = f"الإنترنت: {self.cfg['internet_if'] or '—'}   •   الداخلية: {self.cfg['intranet_if'] or '—'}"
         if silent:
