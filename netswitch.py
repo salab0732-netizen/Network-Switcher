@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.7"
+VERSION = "8.8"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -709,7 +709,6 @@ class App(ctk.CTk):
         self._build()
         self.bind_all("<Control-Key-1>", lambda e: self.request_mode("internet"))
         self.bind_all("<Control-Key-2>", lambda e: self.request_mode("intranet"))
-        self.bind_all("<Control-Key-3>", lambda e: self.request_mode("hybrid"))
         self.bind_all("<F5>", lambda e: self.refresh_now())
         self.after(50, self._pump)
         self.after(200, self.refresh_now)
@@ -869,7 +868,7 @@ class App(ctk.CTk):
         row = ctk.CTkFrame(p, fg_color="transparent")
         row.grid(row=4, column=0, sticky="ew", padx=26)
         self.mode_cards = {}
-        for i, m in enumerate(["hybrid", "intranet", "internet"]):   # من اليمين: الإنترنت أولاً
+        for i, m in enumerate(["intranet", "internet"]):   # من اليمين: الإنترنت أولاً
             row.grid_columnconfigure(i, weight=1, uniform="m")
             mc = ModeCard(row, m, self.request_mode)
             mc.grid(row=0, column=i, sticky="nsew", padx=6)
@@ -886,7 +885,7 @@ class App(ctk.CTk):
         self.card_inet = AdapterCard(ar, "internet")
         self.card_inet.grid(row=0, column=1, sticky="nsew", padx=6)
 
-        ctk.CTkLabel(p, text="اختصارات:  Ctrl+1 الإنترنت   •   Ctrl+2 الداخلية   •   Ctrl+3 المزدوج   •   F5 تحديث",
+        ctk.CTkLabel(p, text="اختصارات:  Ctrl+1 الإنترنت   •   Ctrl+2 الداخلية   •   F5 تحديث",
                      font=F(10), text_color=C["faint"]).grid(row=7, column=0, sticky="e", padx=32, pady=(14, 0))
         return p
 
@@ -1086,8 +1085,8 @@ class App(ctk.CTk):
                     a["gw_manual"] = self.cfg.get("intranet_gw", "")
             self.ui(self._render)
             # بعد إعادة التشغيل تختفي مسارات الوضع المزدوج المؤقتة → إعادة تطبيقها بصمت
-            if first and self.cfg.get("mode") == "hybrid" and self.admin:
-                self.ui(lambda: self.request_mode("hybrid", force=True, quiet=True))
+            if first and self.cfg.get("mode") == "hybrid":   # الوضع المزدوج أُزيل
+                self.cfg["mode"] = ""
         finally:
             self._snap_lock.release()
 
@@ -1100,7 +1099,7 @@ class App(ctk.CTk):
         na = self._adapter(self.cfg.get("intranet_if"))
         saved = self.cfg.get("mode")
         if ia and best == ia["index"]:
-            return "hybrid" if saved == "hybrid" else "internet"
+            return "internet"
         if na and best == na["index"]:
             return "intranet"
         return None
@@ -1176,21 +1175,14 @@ class App(ctk.CTk):
             save_cfg(self.cfg)
             if not quiet:
                 self.log_ui(f"مصدر الإنترنت النشط: {ia['name']}", "info")
-        need = {"internet": [ia], "intranet": [na], "hybrid": [ia, na]}[mode]
+        need = {"internet": [ia], "intranet": [na]}[mode]
         if any(a is None for a in need):
             self.notify("حدّد المحوّلات أولاً من صفحة الإعدادات", "warning")
             self.show_page("settings")
             return
         subnets = []
-        if mode == "hybrid":
-            subnets = [s.strip() for s in self.cfg.get("intranet_subnets", "").split(",") if s.strip()]
-            bad = [s for s in subnets if not _CIDR_RE.match(s)]
-            if bad or not subnets:
-                self.notify(f"نطاقات غير صالحة: {', '.join(bad) or '(فارغة)'}", "error")
-                self.show_page("settings")
-                return
         gw = self.intra_gw(na) if na else ""
-        if mode in ("intranet", "hybrid"):
+        if mode == "intranet":
             if (na.get("status") or "").lower() == "disconnected":
                 self.notify(f"كابل الشبكة الداخلية غير موصول ({na['name']})", "error")
                 return
@@ -1233,20 +1225,18 @@ class App(ctk.CTk):
             if ok:
                 self.cfg["mode"] = mode
             save_cfg(self.cfg)
+            if ok and self.snap:   # تحديث الواجهة فوراً دون انتظار فحص الشبكة
+                self.snap["best"] = res.get("best")
+                self.ui(self._render)
             for e in res.get("errors", []):
                 self.log_ui(f"تنبيه: {e}", "warning")
-            if mode == "hybrid" and res.get("errors"):
-                self.notify("الوضع المزدوج: تعذّر إضافة مسار داخلي — " + str(res["errors"][0])[:90], "warning")
             dt = time.time() - t0
             if ok and not quiet:
-                self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث)", "success")
-                if mode == "internet":
-                    self.notify("الشبكة الداخلية متوقفة في هذا الوضع", "error")
-                elif mode == "intranet":
-                    self.notify("الإنترنت متوقف في هذا الوضع", "error")
+                off = "الشبكة الداخلية" if mode == "internet" else "الإنترنت"
+                self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث) — {off} متوقفة", "warning")
             elif not ok:
                 ist = (res.get("intra_status") or "").lower()
-                if mode in ("intranet", "hybrid") and ist and ist != "up":
+                if mode == "intranet" and ist and ist != "up":
                     self.notify(f"محوّل الشبكة الداخلية غير متصل (الحالة: {res.get('intra_status')})", "error")
                 else:
                     self.notify("لم يتغيّر المسار — انسخ تقرير التشخيص من صفحة السجل", "error")
