@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.6"
+VERSION = "8.7"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -1133,7 +1133,10 @@ class App(ctk.CTk):
         im, nm = self.snap.get("inet_ms", -1), self.snap.get("intra_ms", -1)
         self.lat_inet.set(f"● الإنترنت  {im} ms" if im >= 0 else "● الإنترنت  غير متاح",
                           C["ok"] if im >= 0 else C["err"])
-        if na and self.intra_gw(na):
+        if mode == "internet" and na:
+            # وضع الإنترنت: الشبكة الداخلية معزولة عمداً — نُظهرها متوقفة بالأحمر كما يُظهر العكس
+            self.lat_intra.set("● الداخلية  متوقفة", C["err"])
+        elif na and self.intra_gw(na):
             self.lat_intra.set(f"● الداخلية  {nm} ms" if nm >= 0 else "● الداخلية  غير متاحة",
                                C["ok"] if nm >= 0 else C["err"])
         else:
@@ -1237,6 +1240,10 @@ class App(ctk.CTk):
             dt = time.time() - t0
             if ok and not quiet:
                 self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث)", "success")
+                if mode == "internet":
+                    self.notify("الشبكة الداخلية متوقفة في هذا الوضع", "error")
+                elif mode == "intranet":
+                    self.notify("الإنترنت متوقف في هذا الوضع", "error")
             elif not ok:
                 ist = (res.get("intra_status") or "").lower()
                 if mode in ("intranet", "hybrid") and ist and ist != "up":
