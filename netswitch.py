@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.4"
+VERSION = "8.5"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -376,6 +376,14 @@ class WinBackend:
 def is_wifi(a):
     s = f"{a.get('name','')} {a.get('desc','')} {a.get('media','')}".lower()
     return any(k in s for k in ("wi-fi", "wifi", "wireless", "wlan", "802.11", "sans fil"))
+
+
+def is_sharing(a):
+    """محوّل مشاركة إنترنت/هاتف/خلوي (USB tether, RNDIS) = مصدر إنترنت لا شبكة داخلية.
+    الكابل السلكي العادي يبقى مرشَّح الشبكة الداخلية."""
+    s = f"{a.get('name','')} {a.get('desc','')} {a.get('media','')}".lower()
+    return any(k in s for k in ("internet sharing", "rndis", "remote ndis", "tether",
+                                "cellular", "wwan", "mobile broadband"))
 
 
 class DemoBackend:
@@ -1331,14 +1339,17 @@ class App(ctk.CTk):
         cands = [a for a in ads if a.get("up") and a.get("ip") and a.get("gw")]
         self.log_ui("اكتشاف: فحص الإنترنت لكل محوّل…", "info")
         net = self.backend.internet_by_source([a["ip"] for a in cands])
-        inet_c = [a for a in cands if net.get(a["ip"])]
-        inet_c.sort(key=lambda a: (0 if a["is_wifi"] else 1))
+        # مرشَّح الإنترنت: ما يصل فعلاً إلى 8.8.8.8، أو هو واي فاي/جهاز مشاركة هاتف
+        # (ping -S لا يميّز المحوّل بدقة، فنثق أيضاً بنوع المحوّل). الأفضلية:
+        # واي فاي ← مشاركة هاتف ← البقية؛ فالكابل السلكي لا يُؤخذ إنترنت أمام الهاتف.
+        inet_c = [a for a in cands if net.get(a["ip"]) or a["is_wifi"] or is_sharing(a)]
+        inet_c.sort(key=lambda a: (0 if a["is_wifi"] else 1 if is_sharing(a) else 2))
         inet = inet_c[0] if inet_c else next((a for a in cands if a["is_wifi"]), None)
-        # الداخلية: أي محوّل آخر — متصل (حتى بلا بوابة)، ثم معطّل، ثم بلا كابل
+        # الداخلية: الكابل السلكي العادي (ليس واي فاي ولا جهاز مشاركة) هو المرشَّح
         def rank(a):
             st = (a.get("status") or "").lower()
             return (0 if (a.get("up") and a.get("ip")) else 1 if st == "disabled" else 2,
-                    0 if not a["is_wifi"] else 1,
+                    0 if (not a["is_wifi"] and not is_sharing(a)) else 1,
                     0 if a.get("gw") else 1,
                     0 if "ethernet" in (a["name"] + a.get("desc", "")).lower() else 1)
         if not inet:   # لا إنترنت مؤكد: الوايفي (بأي حالة) هو محوّل الإنترنت
