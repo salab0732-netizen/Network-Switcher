@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Network Switcher v8.0 — DTW ELBAYADH / STT / DEV2026
+Network Switcher v9.2 — DTW ELBAYADH / STT / DEV2026
 
 تبديل سلس بين الإنترنت والشبكة الداخلية **بدون تعطيل أي محوّل**.
 
@@ -9,10 +9,11 @@ Network Switcher v8.0 — DTW ELBAYADH / STT / DEV2026
 بالوايفي، لا انتظار DHCP.
 
 الأوضاع:
-  • الإنترنت          — كل الحركة عبر محوّل الإنترنت
-  • الشبكة الداخلية   — كل الحركة عبر محوّل الشبكة الداخلية
-  • الوضع المزدوج     — الإنترنت افتراضياً + عناوين الشبكة الداخلية عبر محوّلها
-                        (مسارات مؤقتة تُحذف تلقائياً عند إعادة التشغيل)
+  • الإنترنت          — المسار الرئيسي عبر محوّل الإنترنت
+  • الشبكة الداخلية   — المسار الرئيسي عبر محوّل الشبكة الداخلية
+
+تنبيه: تغيير الأولوية ليس عزلاً كاملاً؛ المحوّل الآخر يبقى متصلاً احتياطياً
+(العزل الحقيقي بجدار الحماية مخطط له — Issue #3 المرحلة 2).
 
 لا نوافذ منبثقة: كل الإشعارات داخل الواجهة، وكل أوامر PowerShell تعمل مخفية.
 """
@@ -24,11 +25,11 @@ import time
 import queue
 import random
 import logging
+import logging.handlers
 import platform
 import threading
 import subprocess
 import base64
-import ipaddress
 import pathlib
 import datetime
 
@@ -49,7 +50,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "9.1"
+VERSION = "9.2"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -66,7 +67,8 @@ LOG_FILE = os.path.join(DATA_DIR, "network_switcher.log")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.FileHandler(LOG_FILE, encoding="utf-8")],
+    handlers=[logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3,
+                                                   encoding="utf-8")],
 )
 log = logging.getLogger("NetSwitch")
 
@@ -173,7 +175,7 @@ def ps_json(script, timeout=25):
         log.error(f"PowerShell error: {e}")
         return None
     if r.stderr.strip():
-        log.debug(f"ps stderr: {r.stderr.strip()[:500]}")
+        log.warning(f"ps stderr: {r.stderr.strip()[:1500]}")
     for line in reversed(r.stdout.strip().splitlines()):
         line = line.strip().lstrip("\ufeff")
         if line.startswith("{") or line.startswith("["):
@@ -197,7 +199,8 @@ def as_list(x):
 
 
 _OCT = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_IP_RE = re.compile(rf"^{_OCT}(?:\.{_OCT}){{3}}$")
+# عنوان مضيف/بوابة IPv4 صالح: يرفض 0.x و127.x و224–255.x (بث متعدد/محجوز/255.255.255.255)
+_IP_RE = re.compile(rf"^(?!(?:0|127|22[4-9]|2[3-5]\d)\.){_OCT}(?:\.{_OCT}){{3}}$")
 _CIDR_RE = re.compile(rf"^{_OCT}(?:\.{_OCT}){{3}}/(?:3[0-2]|[12]?\d)$")
 
 
@@ -208,7 +211,7 @@ SNAPSHOT_PS = r"""
 $ErrorActionPreference='SilentlyContinue'
 $out=@()
 $ads = Get-NetAdapter | Where-Object { $_.Status -ne 'Not Present' -and
-  $_.InterfaceDescription -notmatch 'Loopback|Tunnel|Teredo|Bluetooth|ISATAP|6to4|WAN Miniport|Hyper-V|VirtualBox|VMware|TAP-|Npcap|Wi-Fi Direct|Kernel Debug|Kaspersky|VPN|WireGuard|Wintun|OpenVPN|Fortinet|AnyConnect|ZeroTier|Tailscale|NordLynx' }
+  $_.InterfaceDescription -notmatch 'Loopback|Tunnel|Teredo|Bluetooth|ISATAP|6to4|WAN Miniport|VirtualBox|VMware|TAP-|Npcap|Wi-Fi Direct|Kernel Debug|Kaspersky|VPN|WireGuard|Wintun|OpenVPN|Fortinet|AnyConnect|ZeroTier|Tailscale|NordLynx' }
 foreach($a in $ads){
   $ip  = Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1
   $rt  = Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1
@@ -258,13 +261,14 @@ foreach($i in __IPS__){
 """
 
 APPLY_PS = r"""
-$ErrorActionPreference='SilentlyContinue'
+# الأخطاء تُكتب في stderr فتصل إلى السجل (أوامر الاستعلام فقط تُسكَت صراحةً)
+$ErrorActionPreference='Continue'
 $c = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('__CFG__')) | ConvertFrom-Json
-# 0) إعادة تفعيل المحوّلات المطلوبة إن كانت معطّلة (الإصدار السابق كان يعطّلها)
+# 0) تفعيل محوّل الوضع المختار فقط إن كان معطّلاً (بطلب صريح من المستخدم؛ لا يُفعَّل المحوّل الآخر أبداً)
 foreach($i in @($c.enable)){ if($i -gt 0){
   Get-NetAdapter -InterfaceIndex $i | Enable-NetAdapter -Confirm:$false
   for($t=0; $t -lt 24; $t++){
-    $ok = Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '169.254.*' }
+    $ok = Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' }
     if($ok){ break }; Start-Sleep -Milliseconds 500 }
 } }
 function SetM($i,$m){ if($i -gt 0){ foreach($af in 'IPv4','IPv6'){ Set-NetIPInterface -InterfaceIndex $i -AddressFamily $af -InterfaceMetric $m } } }
@@ -273,13 +277,14 @@ function SetM($i,$m){ if($i -gt 0){ foreach($af in 'IPv4','IPv6'){ Set-NetIPInte
 function PinRoute($i){ if($i -gt 0){ foreach($r in @(Get-NetRoute -InterfaceIndex $i -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue)){ Set-NetRoute -InputObject $r -RouteMetric 0 -Confirm:$false -ErrorAction SilentlyContinue } } }
 # 1) تنظيف ما أضافه البرنامج سابقاً فقط
 foreach($r in @($c.remove)){ if($r){ Remove-NetRoute -DestinationPrefix $r.prefix -InterfaceIndex $r.ifIndex -NextHop $r.nexthop -PolicyStore ActiveStore -Confirm:$false } }
-Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'NetSwitch' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }
+Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'NetSwitch' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }
 $added=@(); $errs=@()
 # 2) الأولويات — لا تعطيل لأي محوّل
 switch($c.mode){
   'reset'    { foreach($i in @($c.inet,$c.intra)){ if($i -gt 0){ foreach($af in 'IPv4','IPv6'){ Set-NetIPInterface -InterfaceIndex $i -AddressFamily $af -AutomaticMetric Enabled } } } }
-  'intranet' { SetM $c.intra 5; SetM $c.inet 500; PinRoute $c.intra }
-  default    { SetM $c.inet 5;  SetM $c.intra 500; PinRoute $c.inet }
+  # الخاسر أولاً ثم الفائز: لا لحظة تعادل بأولويتين متساويتين
+  'intranet' { SetM $c.inet 500; SetM $c.intra 5; PinRoute $c.intra }
+  default    { SetM $c.intra 500; SetM $c.inet 5; PinRoute $c.inet }
 }
 # 3) الوضع المزدوج: مسارات مؤقتة (ActiveStore) للشبكة الداخلية
 if($c.mode -eq 'hybrid'){
@@ -295,7 +300,7 @@ if($c.mode -eq 'hybrid'){
 }
 # 4) شبكة داخلية بلا بوابة افتراضية: مسار افتراضي مؤقت عبر البوابة المُدخلة يدوياً
 if($c.mode -eq 'intranet' -and $c.gw_route){
-  $has = Get-NetRoute -InterfaceIndex $c.intra -DestinationPrefix '0.0.0.0/0'
+  $has = Get-NetRoute -InterfaceIndex $c.intra -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue
   if(-not $has){
     try { New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $c.intra -NextHop $c.gw_route -RouteMetric 0 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
           $added += [pscustomobject]@{ prefix='0.0.0.0/0'; ifIndex=[int]$c.intra; nexthop=$c.gw_route } }
@@ -308,27 +313,16 @@ $want = if($c.mode -eq 'intranet'){ [int]$c.intra } else { [int]$c.inet }
 $best = 0
 for($t=0; $t -lt 17; $t++){
   Start-Sleep -Milliseconds 300
-  $best = [int](Find-NetRoute -RemoteIPAddress 8.8.8.8 | Where-Object { $_.InterfaceIndex } | Select-Object -First 1).InterfaceIndex
+  $best = [int](Find-NetRoute -RemoteIPAddress 8.8.8.8 -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex } | Select-Object -First 1).InterfaceIndex
   if($want -le 0 -or $best -eq $want){ break }
   if($t -eq 6){   # إعادة تطبيق مرة واحدة إن لم يستقر
-    switch($c.mode){ 'intranet' { SetM $c.intra 5; SetM $c.inet 500; PinRoute $c.intra } default { SetM $c.inet 5; SetM $c.intra 500; PinRoute $c.inet } }
+    switch($c.mode){ 'intranet' { SetM $c.inet 500; SetM $c.intra 5; PinRoute $c.intra } default { SetM $c.intra 500; SetM $c.inet 5; PinRoute $c.inet } }
   }
 }
-$ist = "$((Get-NetAdapter -InterfaceIndex $c.intra).Status)"
+$ist = "$((Get-NetAdapter -InterfaceIndex $c.intra -ErrorAction SilentlyContinue).Status)"
 [pscustomobject]@{ best=[int]$best; added=@($added); errors=@($errs); intra_status=$ist } | ConvertTo-Json -Compress -Depth 5
 """
 
-
-ENABLE_PS = r"""
-$ErrorActionPreference='SilentlyContinue'
-foreach($i in __IDX__){
-  Get-NetAdapter -InterfaceIndex $i | Enable-NetAdapter -Confirm:$false
-  for($t=0; $t -lt 20; $t++){
-    if(Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '169.254.*' }){ break }
-    Start-Sleep -Milliseconds 500 }
-}
-[pscustomobject]@{ ok=$true } | ConvertTo-Json -Compress
-"""
 
 DIAG_PS = r"""
 $ErrorActionPreference='SilentlyContinue'
@@ -343,7 +337,7 @@ $t += "=== Default routes ===`n" + (Get-NetRoute -DestinationPrefix '0.0.0.0/0' 
 class WinBackend:
     def snapshot(self, intra_ping=""):
         host = ps_str(intra_ping) if _IP_RE.match(intra_ping or "") else "''"
-        d = ps_json(SNAPSHOT_PS.replace("__INTRA__", host), timeout=25)
+        d = ps_json(SNAPSHOT_PS.replace("__INTRA__", host), timeout=SNAPSHOT_TIMEOUT_S)
         if not d:
             return None
         d["adapters"] = as_list(d.get("adapters"))
@@ -362,19 +356,15 @@ class WinBackend:
             return {}
         return {x.get("ip"): bool(x.get("ok")) for x in as_list(d.get("r"))}
 
-    def enable(self, indexes):
-        if indexes:
-            ps_json(ENABLE_PS.replace("__IDX__", "@(" + ",".join(str(int(i)) for i in indexes) + ")"), timeout=30)
-
     def diagnostics(self):
         d = ps_json(DIAG_PS, timeout=30)
         return (d or {}).get("t", "تعذّر جمع التقرير")
 
     def apply(self, cfg):
         payload = base64.b64encode(json.dumps(cfg, ensure_ascii=True).encode("utf-8")).decode("ascii")
-        d = ps_json(APPLY_PS.replace("__CFG__", payload), timeout=40)
+        d = ps_json(APPLY_PS.replace("__CFG__", payload), timeout=60)
         if not d:
-            return {"best": 0, "added": [], "errors": ["تعذّر تشغيل PowerShell"]}
+            return {"best": 0, "added": [], "errors": ["تعذّر تشغيل PowerShell أو انتهت المهلة — قد تكون التغييرات مطبّقة جزئياً"]}
         d["added"] = as_list(d.get("added"))
         d["errors"] = [e for e in as_list(d.get("errors")) if e]
         return d
@@ -392,40 +382,100 @@ class WinBackend:
         try:
             if on:
                 if getattr(sys, "frozen", False):
-                    tr = f'"{sys.executable}" --minimized'
+                    cmd, args = sys.executable, "--minimized"
                 else:
-                    tr = f'"{pythonw_path()}" "{os.path.abspath(__file__)}" --minimized'
-                r = run_hidden(["schtasks", "/Create", "/TN", self.TASK, "/TR", tr,
-                                "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"], 15)
+                    cmd, args = pythonw_path(), f'"{os.path.abspath(__file__)}" --minimized'
+                # تعريف XML بدل القيم الافتراضية لـ schtasks (لا يبدأ على البطارية، يتوقف عند
+                # الانتقال إليها، ويُنهى بعد 72 ساعة)
+                xml_path = os.path.join(DATA_DIR, "autostart_task.xml")
+                with open(xml_path, "w", encoding="utf-16") as f:
+                    f.write(task_xml(cmd, args, os.environ.get("USERDOMAIN", ""),
+                                     os.environ.get("USERNAME", "")))
+                try:
+                    r = run_hidden(["schtasks", "/Create", "/TN", self.TASK, "/XML", xml_path, "/F"], 15)
+                finally:
+                    try:
+                        os.remove(xml_path)
+                    except OSError:
+                        pass
             else:
                 r = run_hidden(["schtasks", "/Delete", "/TN", self.TASK, "/F"], 15)
+            if r.returncode != 0:
+                log.error(f"autostart rc={r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
             return r.returncode == 0
         except Exception as e:
             log.error(f"autostart: {e}")
             return False
 
 
+def _xml_esc(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def task_xml(command, arguments, domain="", user=""):
+    """مهمة عند تسجيل الدخول للمستخدم الحالي بصلاحيات عليا، تعمل على البطارية وبلا حدّ زمني."""
+    uid = f"{domain}\\{user}" if domain and user else user
+    uid_xml = f"<UserId>{_xml_esc(uid)}</UserId>" if uid else ""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>{_xml_esc(APP_NAME)}</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled>{uid_xml}</LogonTrigger></Triggers>
+  <Principals><Principal id="Author">{uid_xml}<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{_xml_esc(command)}</Command><Arguments>{_xml_esc(arguments)}</Arguments></Exec></Actions>
+</Task>
+"""
+
+
 def is_wifi(a):
     s = f"{a.get('name','')} {a.get('desc','')} {a.get('media','')}".lower()
-    return any(k in s for k in ("wi-fi", "wifi", "wireless", "wlan", "802.11", "sans fil"))
+    return any(k in s for k in ("wi-fi", "wifi", "wireless", "wlan", "802.11", "sans fil",
+                                "لاسلكي", "واي فاي", "وايفاي"))
 
 
 VIRTUAL_KEYS = ("kaspersky", "vpn", "wireguard", "wintun", "openvpn", "fortinet", "anyconnect",
                 "zerotier", "tailscale", "nordlynx", "tap-", "virtual", "vmware", "hyper-v", "loopback")
+# محوّلات Hyper-V الداخلية فقط (Default Switch / WSL) — أما External Switch فيحمل الشبكة الفعلية
+HYPERV_INTERNAL_KEYS = ("default switch", "wsl", "internal")
 
 
 def is_virtual(a):
-    """محوّل افتراضي/VPN (مثل Kaspersky VPN) — ليس بطاقة شبكة حقيقية فلا يصلح للإنترنت ولا للداخلية"""
-    s = f"{a.get('name','')} {a.get('desc','')}".lower()
+    """محوّل افتراضي/VPN (مثل Kaspersky VPN) — ليس بطاقة شبكة حقيقية فلا يصلح للإنترنت ولا للداخلية.
+    استثناء: «Hyper-V Virtual Ethernet Adapter» لمحوّل External Switch هو الشبكة الحقيقية."""
+    name = str(a.get("name", "")).lower()
+    desc = str(a.get("desc", "")).lower()
+    if "hyper-v virtual ethernet adapter" in desc:
+        return any(k in name for k in HYPERV_INTERNAL_KEYS)
+    s = f"{name} {desc}"
     return any(k in s for k in VIRTUAL_KEYS)
 
 
 def is_sharing(a):
-    """محوّل مشاركة إنترنت/هاتف/خلوي (USB tether, RNDIS) = مصدر إنترنت لا شبكة داخلية.
+    """محوّل مشاركة إنترنت/هاتف/خلوي (USB tether, RNDIS, iPhone) = مصدر إنترنت لا شبكة داخلية.
     الكابل السلكي العادي يبقى مرشَّح الشبكة الداخلية."""
     s = f"{a.get('name','')} {a.get('desc','')} {a.get('media','')}".lower()
     return any(k in s for k in ("internet sharing", "rndis", "remote ndis", "tether",
-                                "cellular", "wwan", "mobile broadband"))
+                                "cellular", "wwan", "mobile broadband",
+                                "apple mobile device", "iphone", "ipheth"))
+
+
+def is_usb(a):
+    return "usb" in f"{a.get('name','')} {a.get('desc','')}".lower()
+
+
+def is_ethernet_name(a):
+    s = f"{a.get('name','')} {a.get('desc','')} {a.get('media','')}".lower()
+    return any(k in s for k in ("ethernet", "إيثرنت", "ايثرنت", "802.3", "gbe", "local area connection",
+                                "connexion au réseau local"))
 
 
 class DemoBackend:
@@ -463,14 +513,11 @@ class DemoBackend:
             self.best = cfg["intra"]
         else:
             self.best = cfg["inet"] or 12
+        if self.eth_disabled and 7 in cfg.get("enable", []):
+            self.eth_disabled = False
         added = [{"prefix": p, "ifIndex": cfg["intra"], "nexthop": cfg["intra_gw"]}
                  for p in cfg.get("subnets", [])] if cfg["mode"] == "hybrid" else []
         return {"best": self.best, "added": added, "errors": [], "intra_status": "Up"}
-
-    def enable(self, indexes):
-        time.sleep(0.5)
-        if 7 in indexes:
-            self.eth_disabled = False
 
     def diagnostics(self):
         return "demo diagnostics"
@@ -520,21 +567,42 @@ DEFAULT_CFG = {
 }
 
 
-def load_cfg():
+def _valid_route(r):
+    return (isinstance(r, dict) and isinstance(r.get("prefix"), str) and _CIDR_RE.match(r["prefix"])
+            and isinstance(r.get("ifIndex"), int) and isinstance(r.get("nexthop"), str)
+            and _IP_RE.match(r["nexthop"]))
+
+
+def sanitize_cfg(raw):
+    """config.json قابل للكتابة من أي عملية غير مرتفعة ويقرؤه برنامج بصلاحيات المدير:
+    كل قيمة تُفحص نوعاً وصيغةً، وما لا يصح يُستبدل بالقيمة الافتراضية."""
     cfg = dict(DEFAULT_CFG)
+    if not isinstance(raw, dict):
+        return cfg
+    for k in ("internet_if", "intranet_if", "intranet_subnets", "intranet_domain"):
+        v = raw.get(k)
+        if isinstance(v, str) and len(v) <= 512:
+            cfg[k] = v
+    gw = raw.get("intranet_gw")
+    cfg["intranet_gw"] = gw if isinstance(gw, str) and _IP_RE.match(gw) else ""
+    mode = raw.get("mode")
+    cfg["mode"] = mode if mode in ("internet", "intranet") else ""   # «hybrid» أُزيل
+    routes = raw.get("added_routes")
+    cfg["added_routes"] = [r for r in routes if _valid_route(r)] if isinstance(routes, list) else []
+    return cfg
+
+
+def load_cfg():
+    raw = {}
     try:
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, encoding="utf-8") as f:
-                cfg.update(json.load(f))
+                raw = json.load(f)
     except Exception as e:
         log.error(f"config load: {e}")
-    # ترحيل: v8.5 كانت تضيّق النطاق إلى شبكة الكابل وحدها فتُخفي بقية الشبكة الداخلية
-    try:
-        subs = [x.strip() for x in str(cfg.get("intranet_subnets", "")).split(",") if x.strip()]
-        if len(subs) == 1 and ipaddress.ip_network(subs[0], strict=False).prefixlen >= 16:
-            cfg["intranet_subnets"] = DEFAULT_CFG["intranet_subnets"]
-    except Exception:
-        pass
+    cfg = sanitize_cfg(raw)
+    if isinstance(raw, dict) and raw.get("mode") == "hybrid":
+        log.info("config: الوضع المزدوج أُزيل — أُعيد ضبط الوضع")
     return cfg
 
 
@@ -683,7 +751,7 @@ class AdapterCard(Card):
         self.vals["metric"].configure(text=str(a.get("metric", "—")))
         st = (a.get("status") or "").lower()
         if st == "disabled":
-            self.state_pill.set("معطّل • سيُفعَّل", C["warn"])
+            self.state_pill.set("معطّل • يُفعَّل عند اختياره", C["warn"])
         elif st == "disconnected":
             self.state_pill.set("الكابل غير موصول", C["err"])
         elif not a.get("up"):
@@ -720,6 +788,10 @@ class Toast(ctk.CTkFrame):
 # ══════════════════════════════════════════════════════════════════════════════
 #  التطبيق
 # ══════════════════════════════════════════════════════════════════════════════
+SNAPSHOT_TIMEOUT_S = 25
+REFRESH_WAIT_S = SNAPSHOT_TIMEOUT_S + 5   # انتظار التحديث بعد التبديل ≥ أطول قراءة ممكنة
+
+
 class App(ctk.CTk):
     POLL_MS = 6000
 
@@ -1094,10 +1166,14 @@ class App(ctk.CTk):
         self.after(self.POLL_MS, self._poll)
 
     def _refresh_worker(self, wait=False):
-        # wait=True: انتظر انتهاء التحديث الجاري (حتى 6 ث) بدل التخطّي
-        got = self._snap_lock.acquire(timeout=6) if wait else self._snap_lock.acquire(blocking=False)
+        # wait=True (بعد التبديل): انتظر انتهاء القراءة الجارية بدل التخطّي
+        got = (self._snap_lock.acquire(timeout=REFRESH_WAIT_S) if wait
+               else self._snap_lock.acquire(blocking=False))
         if not got:
+            if wait:
+                log.warning("refresh after switch skipped: snapshot lock busy")
             return
+        need_detect = False
         try:
             snap = self.backend.snapshot(intra_ping=self.intra_gw())
             if not snap:
@@ -1107,30 +1183,22 @@ class App(ctk.CTk):
             first = self._first_snap
             self._first_snap = False
             names = {a["name"] for a in snap["adapters"]}
-            if first and (not self.cfg.get("internet_if") or not self.cfg.get("intranet_if")
-                          or self.cfg.get("internet_if") not in names
-                          or self.cfg.get("intranet_if") not in names):
-                self._detect_worker(silent=True)
-            # إعادة تفعيل محوّل تركه الإصدار السابق معطّلاً (المحوّلان يجب أن يبقيا متصلين)
-            if first and self.admin:
-                dis = [a for a in snap["adapters"]
-                       if a["name"] in (self.cfg.get("internet_if"), self.cfg.get("intranet_if"))
-                       and (a.get("status") or "").lower() == "disabled"]
-                if dis:
-                    self.log_ui("إعادة تفعيل: " + "، ".join(a["name"] for a in dis), "warning")
-                    self.backend.enable([a["index"] for a in dis])
-                    snap = self.backend.snapshot(intra_ping=self.intra_gw()) or snap
-                    self.snap = snap
-                    self.notify("أُعيد تفعيل " + "، ".join(a["name"] for a in dis), "success")
+            if first:
+                if not self.cfg.get("internet_if") or not self.cfg.get("intranet_if"):
+                    need_detect = True   # أول تشغيل: لا أدوار محفوظة بعد
+                elif self.cfg.get("intranet_if") not in names:
+                    # لا نقلب الأدوار بصمت (قد يُختار الهاتف شبكةً داخلية)؛ المستخدم يقرّر
+                    self.log_ui(f"محوّل الشبكة الداخلية «{self.cfg['intranet_if']}» غير موجود — "
+                                "اختره من الإعدادات أو اضغط «اكتشاف تلقائي»", "warning")
+                # ملاحظة: لا إعادة تفعيل تلقائية لأي محوّل — تعطيله قد يكون مقصوداً للعزل
             for a in snap["adapters"]:
                 if a["name"] == self.cfg.get("intranet_if") and not a.get("gw"):
                     a["gw_manual"] = self.cfg.get("intranet_gw", "")
             self.ui(self._render)
-            # بعد إعادة التشغيل تختفي مسارات الوضع المزدوج المؤقتة → إعادة تطبيقها بصمت
-            if first and self.cfg.get("mode") == "hybrid":   # الوضع المزدوج أُزيل
-                self.cfg["mode"] = ""
         finally:
             self._snap_lock.release()
+        if need_detect:   # خارج القفل: الاكتشاف يشغّل ping لكل محوّل وقد يطول
+            self._detect_worker(silent=True)
 
     def current_mode(self):
         """الوضع الفعلي حسب جدول التوجيه (وليس فقط ما حُفظ)"""
@@ -1139,7 +1207,6 @@ class App(ctk.CTk):
         best = self.snap.get("best")
         ia = self._adapter(self.cfg.get("internet_if"))
         na = self._adapter(self.cfg.get("intranet_if"))
-        saved = self.cfg.get("mode")
         if ia and best == ia["index"]:
             return "internet"
         if na and best == na["index"]:
@@ -1174,9 +1241,12 @@ class App(ctk.CTk):
         im, nm = self.snap.get("inet_ms", -1), self.snap.get("intra_ms", -1)
         self.lat_inet.set(f"● الإنترنت  {im} ms" if im >= 0 else "● الإنترنت  غير متاح",
                           C["ok"] if im >= 0 else C["err"])
-        if mode == "internet" and na:
-            # وضع الإنترنت: الشبكة الداخلية معزولة عمداً — نُظهرها متوقفة بالأحمر كما يُظهر العكس
-            self.lat_intra.set("● الداخلية  متوقفة", C["err"])
+        if mode == "internet" and na and self.intra_gw(na):
+            # تغيير الأولوية لا يعزل: نعرض القياس الفعلي. وصول البوابة = الداخلية متصلة احتياطياً
+            if nm >= 0:
+                self.lat_intra.set(f"● الداخلية  {nm} ms • احتياطي (غير معزولة)", C["warn"])
+            else:
+                self.lat_intra.set("● الداخلية  لا تستجيب", C["muted"])
         elif na and self.intra_gw(na):
             self.lat_intra.set(f"● الداخلية  {nm} ms" if nm >= 0 else "● الداخلية  غير متاحة",
                                C["ok"] if nm >= 0 else C["err"])
@@ -1188,15 +1258,16 @@ class App(ctk.CTk):
 
     # ── التبديل ─────────────────────────────────────────────────────────────
     def _pick_internet(self):
-        """محوّل الإنترنت الفعّال: المحدَّد إن كان موصولاً، وإلا أي محوّل آخر
-        موصول له بوابة (ليس محوّل الشبكة الداخلية)، مع تفضيل الواي فاي. بلا ping
-        حتى لا تتجمّد الواجهة."""
+        """محوّل الإنترنت الفعّال: المحدَّد إن كان موصولاً، وإلا واي فاي أو مشاركة هاتف
+        موصولة لها بوابة (ليس محوّل الشبكة الداخلية)، مع تفضيل الواي فاي. لا يُؤخذ كابل
+        سلكي آخر تلقائياً (قد يكون شبكة داخلية ثانية). بلا ping حتى لا تتجمّد الواجهة."""
         cfg_a = self._adapter(self.cfg.get("internet_if"))
         if cfg_a and cfg_a.get("up") and cfg_a.get("ip"):
             return cfg_a
         intra = self.cfg.get("intranet_if")
         ups = [a for a in (self.snap or {}).get("adapters", [])
-               if a.get("up") and a.get("ip") and a.get("gw") and a["name"] != intra]
+               if a.get("up") and a.get("ip") and a.get("gw") and a["name"] != intra
+               and (a.get("is_wifi") or is_sharing(a)) and not is_virtual(a)]
         ups.sort(key=lambda a: 0 if a["is_wifi"] else 1)
         return ups[0] if ups else cfg_a
 
@@ -1232,7 +1303,11 @@ class App(ctk.CTk):
                 self.notify("الشبكة الداخلية بلا بوابة — أدخل «بوابة الشبكة الداخلية» في الإعدادات", "warning")
                 self.show_page("settings")
                 return
-        enable = [a["index"] for a in (ia, na) if a and (a.get("status") or "").lower() == "disabled"]
+        target = ia if mode == "internet" else na
+        # تفعيل محوّل الوضع المختار فقط (طلب صريح)؛ المحوّل الآخر لا يُلمس
+        enable = [target["index"]] if (target.get("status") or "").lower() == "disabled" else []
+        if enable:
+            self.log_ui(f"تفعيل {target['name']} (كان معطّلاً)", "warning")
 
         self.busy = True
         self.mode_cards[mode].set_busy(True)
@@ -1264,8 +1339,9 @@ class App(ctk.CTk):
                 self.cfg["added_routes"] = res.get("added", [])
             expected = payload["intra"] if mode == "intranet" else payload["inet"]
             ok = res.get("best") == expected
-            if ok:
-                self.cfg["mode"] = mode
+            with _CFG_LOCK:
+                if ok:
+                    self.cfg["mode"] = mode
             save_cfg(self.cfg)
             if ok and self.snap:   # تحديث الواجهة فوراً دون انتظار فحص الشبكة
                 self.snap["best"] = res.get("best")
@@ -1274,8 +1350,9 @@ class App(ctk.CTk):
                 self.log_ui(f"تنبيه: {e}", "warning")
             dt = time.time() - t0
             if ok and not quiet:
-                off = "الشبكة الداخلية" if mode == "internet" else "الإنترنت"
-                self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث) — {off} متوقفة", "warning")
+                other = "الشبكة الداخلية" if mode == "internet" else "الإنترنت"
+                self.notify(f"تم التبديل إلى {MODE_META[mode]['title']}  ({dt:.1f} ث) — "
+                            f"{other} متصلة احتياطياً", "success")
             elif not ok:
                 ist = (res.get("intra_status") or "").lower()
                 if mode == "intranet" and ist and ist != "up":
@@ -1311,15 +1388,28 @@ class App(ctk.CTk):
                    "remove": self.cfg.get("added_routes", [])}
         self.busy = True
 
+        for c in self.mode_cards.values():
+            c.set_enabled(False)
+
         def work():
             try:
-                self.backend.apply(payload)
-                self.cfg["added_routes"] = []
-                self.cfg["mode"] = ""
+                res = self.backend.apply(payload)
+                with _CFG_LOCK:
+                    self.cfg["added_routes"] = []
+                    self.cfg["mode"] = ""
                 save_cfg(self.cfg)
+                for e in res.get("errors", []):
+                    self.log_ui(f"تنبيه: {e}", "warning")
                 self.notify("تمت استعادة الأولوية التلقائية لويندوز", "success")
+            except Exception as e:
+                log.exception("reset")
+                self.notify(f"خطأ أثناء الاستعادة: {e}", "error")
             finally:
-                self.busy = False
+                def done():
+                    self.busy = False
+                    for c in self.mode_cards.values():
+                        c.set_enabled(self.admin)
+                self.ui(done)
                 self._refresh_worker_wait()
         threading.Thread(target=work, daemon=True).start()
 
@@ -1353,12 +1443,13 @@ class App(ctk.CTk):
             return
         gw = self.en_gw.get().strip()
         if gw and not _IP_RE.match(gw):
-            self.notify(f"بوابة غير صالحة: {gw}", "error")
+            self.notify(f"بوابة غير صالحة: {gw} (يجب أن تكون عنوان IPv4 لمضيف)", "error")
             return
-        self.cfg["intranet_gw"] = gw
-        self.cfg.update({"internet_if": inet, "intranet_if": intra,
-                         "intranet_subnets": ", ".join(subnets),
-                         "intranet_domain": self.en_domain.get().strip()})
+        with _CFG_LOCK:
+            self.cfg["intranet_gw"] = gw
+            self.cfg.update({"internet_if": inet, "intranet_if": intra,
+                             "intranet_subnets": ", ".join(subnets),
+                             "intranet_domain": self.en_domain.get().strip()})
         save_cfg(self.cfg)
         self.notify("تم حفظ الإعدادات", "success")
         self.refresh_now()
@@ -1390,9 +1481,10 @@ class App(ctk.CTk):
         # الداخلية: الكابل السلكي العادي (ليس واي فاي ولا مشاركة هاتف) — حتى لو كان يحمل الإنترنت حالياً
         def rank(a):
             st = (a.get("status") or "").lower()
-            return (0 if (a.get("up") and a.get("ip")) else 1 if st == "disabled" else 2,
-                    0 if a.get("gw") else 1,
-                    0 if "ethernet" in (a["name"] + a.get("desc", "")).lower() else 1)
+            return (0 if not is_usb(a) else 1,          # البطاقة المدمجة قبل محوّلات USB/Dock
+                    0 if is_ethernet_name(a) else 1,     # يعمل مع أسماء ويندوز العربية/الفرنسية
+                    0 if (a.get("up") and a.get("ip")) else 1 if st == "disabled" else 2,
+                    0 if a.get("gw") else 1)
         wired = sorted([a for a in ads if not a["is_wifi"] and not is_sharing(a)], key=rank)
         intra = wired[0] if wired else None
         # الإنترنت: واي فاي ← مشاركة هاتف/USB (الأفضل المتصل منها) ← وإلا محوّل غير الداخلية يصل للإنترنت
@@ -1401,8 +1493,7 @@ class App(ctk.CTk):
         inet_c = sorted([a for a in ads if a["is_wifi"] or is_sharing(a)], key=inet_rank)
         inet = inet_c[0] if inet_c else next(
             (a for a in cands if a is not intra and net.get(a["ip"])), None)
-        if not intra:   # لا كابل سلكي أصلاً
-            intra = next((a for a in ads if a is not inet), None)
+        # لا كابل سلكي أصلاً: لا نرشّح واي فاي أو هاتفاً للداخلية — يبقى الدور فارغاً ليحدده المستخدم
         with _CFG_LOCK:
             self.cfg["internet_if"] = inet["name"] if inet else ""
             self.cfg["intranet_if"] = intra["name"] if intra else ""

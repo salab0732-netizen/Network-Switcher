@@ -13,12 +13,12 @@ where py >nul 2>&1 && (set "PY=py -3") || (set "PY=python")
 
 echo [2/4] Installing build tools...
 %PY% -m pip install --upgrade pip >nul
-%PY% -m pip install --upgrade pyinstaller customtkinter pillow || (echo  pip failed & pause & exit /b 1)
+%PY% -m pip install --upgrade pyinstaller customtkinter pillow pystray || (echo  pip failed & pause & exit /b 1)
 
 echo [3/4] Building NetworkSwitcher.exe ...
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
   --name NetworkSwitcher --icon app.ico --add-data "app.ico;." ^
-  --collect-data customtkinter netswitch.py || (echo  Build failed & pause & exit /b 1)
+  --collect-data customtkinter --collect-submodules pystray netswitch.py || (echo  Build failed & pause & exit /b 1)
 
 echo [4/4] Installing and creating desktop shortcut...
 set "DEST=%LOCALAPPDATA%\Programs\NetworkSwitcher"
