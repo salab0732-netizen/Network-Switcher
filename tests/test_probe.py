@@ -30,7 +30,8 @@ def test_open_and_refused_both_mean_reachable():
         assert probe.tcp_probe("127.0.0.1", port, src="127.0.0.1")[0] == "open"
     finally:
         s.close()
-    assert probe.tcp_probe("127.0.0.1", port)[0] == "open"       # RST = الطريق مفتوح
+    # RST = الطريق مفتوح. ويندوز يعيد محاولة SYN على loopback المغلق (~2 ث) قبل الرفض
+    assert probe.tcp_probe("127.0.0.1", port, timeout=6)[0] == "open"
 
 
 def test_bad_source_is_noaddr():
