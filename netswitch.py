@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "8.9"
+VERSION = "9.0"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -221,7 +221,30 @@ foreach($a in $ads){
 $best = (Find-NetRoute -RemoteIPAddress 8.8.8.8 | Where-Object { $_.InterfaceIndex } | Select-Object -First 1).InterfaceIndex
 $p = New-Object System.Net.NetworkInformation.Ping
 function P($h){ if(-not $h){ return -1 }; try { $r=$p.Send($h,1000); if($r.Status -eq 'Success'){ [int]$r.RoundtripTime } else { -1 } } catch { -1 } }
-[pscustomobject]@{ adapters=@($out); best=[int]$best; inet_ms=(P '8.8.8.8'); intra_ms=(P __INTRA__) } | ConvertTo-Json -Compress -Depth 5
+# فحص الإنترنت: كثير من الشبكات (مؤسسات/جدران نارية) تحجب ICMP إلى 8.8.8.8 رغم أن الإنترنت يعمل،
+# فنجرّب ICMP أولاً ثم TCP (متوازي) ثم HTTP عبر وكيل النظام، ولا نُعلن «غير متاح» إلا إذا فشلت كلها.
+function TcpAny($targets,$ms){
+  $cs=@(); foreach($t in $targets){ $c=New-Object System.Net.Sockets.TcpClient; $cs+=$c; try { [void]$c.BeginConnect($t[0],[int]$t[1],$null,$null) } catch {} }
+  $sw=[System.Diagnostics.Stopwatch]::StartNew(); $r=-1
+  while($r -lt 0 -and $sw.ElapsedMilliseconds -lt $ms){
+    foreach($c in $cs){ if($c.Connected){ $r=[int][Math]::Max(1,$sw.ElapsedMilliseconds); break } }
+    if($r -lt 0){ Start-Sleep -Milliseconds 25 } }
+  foreach($c in $cs){ try { $c.Close() } catch {} }
+  return $r
+}
+function HttpMs(){
+  try { $sw=[System.Diagnostics.Stopwatch]::StartNew()
+    $w=[System.Net.WebRequest]::Create('http://www.msftconnecttest.com/connecttest.txt')
+    $w.Timeout=2500; $w.Proxy=[System.Net.WebRequest]::GetSystemWebProxy(); $w.Proxy.Credentials=[System.Net.CredentialCache]::DefaultCredentials
+    $resp=$w.GetResponse(); $resp.Close(); return [int][Math]::Max(1,$sw.ElapsedMilliseconds)
+  } catch { return -1 }
+}
+function InetMs(){
+  $m = P '8.8.8.8'; if($m -ge 0){ return $m }
+  $m = TcpAny @(@('8.8.8.8',53),@('1.1.1.1',443),@('8.8.8.8',443),@('1.1.1.1',53)) 1500; if($m -ge 0){ return $m }
+  return (HttpMs)
+}
+[pscustomobject]@{ adapters=@($out); best=[int]$best; inet_ms=(InetMs); intra_ms=(P __INTRA__) } | ConvertTo-Json -Compress -Depth 5
 """
 
 DETECT_PS = r"""
