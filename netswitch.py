@@ -49,7 +49,7 @@ except Exception:  # pystray غير متوفّرة: البرنامج يعمل ب
     HAS_TRAY = False
 
 APP_NAME = "Network Switcher"
-VERSION = "9.0"
+VERSION = "9.1"
 BRAND = "DTW ELBAYADH  •  STT  •  DEV2026"
 IS_WIN = platform.system() == "Windows"
 DEMO = (not IS_WIN) or ("--demo" in sys.argv)
@@ -208,7 +208,7 @@ SNAPSHOT_PS = r"""
 $ErrorActionPreference='SilentlyContinue'
 $out=@()
 $ads = Get-NetAdapter | Where-Object { $_.Status -ne 'Not Present' -and
-  $_.InterfaceDescription -notmatch 'Loopback|Tunnel|Teredo|Bluetooth|ISATAP|6to4|WAN Miniport|Hyper-V|VirtualBox|VMware|TAP-|Npcap|Wi-Fi Direct|Kernel Debug' }
+  $_.InterfaceDescription -notmatch 'Loopback|Tunnel|Teredo|Bluetooth|ISATAP|6to4|WAN Miniport|Hyper-V|VirtualBox|VMware|TAP-|Npcap|Wi-Fi Direct|Kernel Debug|Kaspersky|VPN|WireGuard|Wintun|OpenVPN|Fortinet|AnyConnect|ZeroTier|Tailscale|NordLynx' }
 foreach($a in $ads){
   $ip  = Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1
   $rt  = Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1
@@ -408,6 +408,16 @@ class WinBackend:
 def is_wifi(a):
     s = f"{a.get('name','')} {a.get('desc','')} {a.get('media','')}".lower()
     return any(k in s for k in ("wi-fi", "wifi", "wireless", "wlan", "802.11", "sans fil"))
+
+
+VIRTUAL_KEYS = ("kaspersky", "vpn", "wireguard", "wintun", "openvpn", "fortinet", "anyconnect",
+                "zerotier", "tailscale", "nordlynx", "tap-", "virtual", "vmware", "hyper-v", "loopback")
+
+
+def is_virtual(a):
+    """محوّل افتراضي/VPN (مثل Kaspersky VPN) — ليس بطاقة شبكة حقيقية فلا يصلح للإنترنت ولا للداخلية"""
+    s = f"{a.get('name','')} {a.get('desc','')}".lower()
+    return any(k in s for k in VIRTUAL_KEYS)
 
 
 def is_sharing(a):
@@ -1373,27 +1383,26 @@ class App(ctk.CTk):
         if not snap:
             self.notify("تعذّر قراءة المحوّلات", "error")
             return
-        ads = snap["adapters"]
+        ads = [a for a in snap["adapters"] if not is_virtual(a)]
         cands = [a for a in ads if a.get("up") and a.get("ip") and a.get("gw")]
         self.log_ui("اكتشاف: فحص الإنترنت لكل محوّل…", "info")
         net = self.backend.internet_by_source([a["ip"] for a in cands])
-        # مرشَّح الإنترنت: ما يصل فعلاً إلى 8.8.8.8، أو هو واي فاي/جهاز مشاركة هاتف
-        # (ping -S لا يميّز المحوّل بدقة، فنثق أيضاً بنوع المحوّل). الأفضلية:
-        # واي فاي ← مشاركة هاتف ← البقية؛ فالكابل السلكي لا يُؤخذ إنترنت أمام الهاتف.
-        inet_c = [a for a in cands if net.get(a["ip"]) or a["is_wifi"] or is_sharing(a)]
-        inet_c.sort(key=lambda a: (0 if a["is_wifi"] else 1 if is_sharing(a) else 2))
-        inet = inet_c[0] if inet_c else next((a for a in cands if a["is_wifi"]), None)
-        # الداخلية: الكابل السلكي العادي (ليس واي فاي ولا جهاز مشاركة) هو المرشَّح
+        # الداخلية: الكابل السلكي العادي (ليس واي فاي ولا مشاركة هاتف) — حتى لو كان يحمل الإنترنت حالياً
         def rank(a):
             st = (a.get("status") or "").lower()
             return (0 if (a.get("up") and a.get("ip")) else 1 if st == "disabled" else 2,
-                    0 if (not a["is_wifi"] and not is_sharing(a)) else 1,
                     0 if a.get("gw") else 1,
                     0 if "ethernet" in (a["name"] + a.get("desc", "")).lower() else 1)
-        if not inet:   # لا إنترنت مؤكد: الوايفي (بأي حالة) هو محوّل الإنترنت
-            inet = next((a for a in sorted(ads, key=lambda a: 0 if a.get("up") else 1) if a["is_wifi"]), None)
-        rest = sorted([a for a in ads if a is not inet], key=rank)
-        intra = rest[0] if rest else None
+        wired = sorted([a for a in ads if not a["is_wifi"] and not is_sharing(a)], key=rank)
+        intra = wired[0] if wired else None
+        # الإنترنت: واي فاي ← مشاركة هاتف/USB (الأفضل المتصل منها) ← وإلا محوّل غير الداخلية يصل للإنترنت
+        def inet_rank(a):
+            return (0 if (a.get("up") and a.get("ip")) else 1, 0 if a["is_wifi"] else 1)
+        inet_c = sorted([a for a in ads if a["is_wifi"] or is_sharing(a)], key=inet_rank)
+        inet = inet_c[0] if inet_c else next(
+            (a for a in cands if a is not intra and net.get(a["ip"])), None)
+        if not intra:   # لا كابل سلكي أصلاً
+            intra = next((a for a in ads if a is not inet), None)
         with _CFG_LOCK:
             self.cfg["internet_if"] = inet["name"] if inet else ""
             self.cfg["intranet_if"] = intra["name"] if intra else ""
