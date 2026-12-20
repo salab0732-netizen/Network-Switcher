@@ -1,0 +1,110 @@
+name: CI
+
+# اختبارات + بناء نسخة تجريبية عند كل دفع أو Pull Request. لا نشر هنا: النشر يدوي (release.yml).
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["**.md"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.windows.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Tests (Linux + GUI demo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb >/dev/null
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Unit tests
+        run: python -m pytest -q
+      - name: GUI self-test (demo backend under Xvfb)
+        run: xvfb-run -a python netswitch.py --demo --selftest 1 --json-file selftest-demo.json
+      - name: CLI (demo)
+        run: python netswitch.py --demo --status --no-probe --json-file status-demo.json
+
+  windows:
+    name: Windows (tests, smoke, build, installer)
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Unit tests (incl. PowerShell parser + persistent session)
+        run: python -m pytest -q
+      - name: Real Windows smoke (read-only + firewall rules created disabled)
+        run: python tools/win_smoke.py
+      - name: GUI self-test (real backend, no switching)
+        run: python netswitch.py --no-elevate --selftest 1 --json-file selftest-win.json
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "v=$(python tools/make_version_file.py build/version_info.txt)" >> "$GITHUB_OUTPUT"
+      - name: Build (onedir for installer + onefile portable)
+        shell: bash
+        run: |
+          COMMON="--noconfirm --clean --windowed --uac-admin --name NetworkSwitcher --icon app.ico \
+            --add-data app.ico;. --collect-data customtkinter --collect-submodules pystray \
+            --version-file build/version_info.txt"
+          pyinstaller $COMMON --onedir netswitch.py
+          pyinstaller $COMMON --onefile --distpath dist-portable --workpath build-portable netswitch.py
+      - name: Built exe smoke (--status)
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\NetworkSwitcher\NetworkSwitcher.exe -ArgumentList '--status','--json-file',"$PWD\status-exe.json" -Wait -PassThru
+          Get-Content status-exe.json
+          if ($p.ExitCode -ne 0) { throw "exe --status exit $($p.ExitCode)" }
+          $p = Start-Process dist-portable\NetworkSwitcher.exe -ArgumentList '--status','--no-probe','--json-file',"$PWD\status-portable.json" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "portable --status exit $($p.ExitCode)" }
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco upgrade innosetup -y --no-progress | Out-Null
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe","$env:ProgramFiles\Inno Setup 6\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          & $iscc.FullName "/DMyAppVersion=${{ steps.ver.outputs.v }}" installer\NetworkSwitcher.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
+      - name: Install / run / uninstall test
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\NetworkSwitcher-Setup-*.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $exe = "$env:ProgramFiles\NetworkSwitcher\NetworkSwitcher.exe"
+          if (-not (Test-Path $exe)) { throw "not installed: $exe" }
+          $p = Start-Process $exe -ArgumentList '--status','--no-probe','--json-file',"$PWD\status-installed.json" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installed exe exit $($p.ExitCode)" }
+          Start-Process "$env:ProgramFiles\NetworkSwitcher\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep 3
+          if (Test-Path $exe) { throw "uninstall left $exe" }
+          if (@(Get-NetFirewallRule -Group NetworkSwitcher -ErrorAction SilentlyContinue).Count) { throw "rules left after uninstall" }
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir -p out
+          cp dist/NetworkSwitcher-Setup-*.exe out/
+          cp dist-portable/NetworkSwitcher.exe out/NetworkSwitcher.exe
+          cp selftest-win.json status-exe.json out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetworkSwitcher-v${{ steps.ver.outputs.v }}
+          path: out/
+          retention-days: 14
