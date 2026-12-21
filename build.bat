@@ -4,34 +4,37 @@ setlocal
 cd /d "%~dp0"
 title Network Switcher - Build
 
-echo [1/4] Checking Python...
+echo [1/5] Checking Python...
 where py >nul 2>&1 && (set "PY=py -3") || (set "PY=python")
 %PY% --version >nul 2>&1 || (
   echo  Python not found. Install it from python.org and tick "Add to PATH".
   pause & exit /b 1
 )
 
-echo [2/4] Installing build tools...
+echo [2/5] Installing build tools (pinned versions)...
 %PY% -m pip install --upgrade pip >nul
-%PY% -m pip install --upgrade pyinstaller customtkinter pillow || (echo  pip failed & pause & exit /b 1)
+%PY% -m pip install -r requirements-dev.txt || (echo  pip failed & pause & exit /b 1)
 
-echo [3/4] Building NetworkSwitcher.exe ...
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
-  --name NetworkSwitcher --icon app.ico --add-data "app.ico;." ^
-  --collect-data customtkinter netswitch.py || (echo  Build failed & pause & exit /b 1)
+echo [3/5] Running tests...
+%PY% -m pytest -q || (echo  Tests failed & pause & exit /b 1)
 
-echo [4/4] Installing and creating desktop shortcut...
-set "DEST=%LOCALAPPDATA%\Programs\NetworkSwitcher"
-if not exist "%DEST%" mkdir "%DEST%"
-taskkill /IM NetworkSwitcher.exe /F >nul 2>&1
-copy /Y "dist\NetworkSwitcher.exe" "%DEST%\" >nul
-copy /Y "app.ico" "%DEST%\" >nul
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Network Switcher.lnk'));" ^
-  "$s.TargetPath='%DEST%\NetworkSwitcher.exe'; $s.WorkingDirectory='%DEST%'; $s.IconLocation='%DEST%\app.ico,0';" ^
-  "$s.Description='Network Switcher - DTW ELBAYADH'; $s.Save()"
+echo [4/5] Building (installer folder + portable exe)...
+for /f %%v in ('%PY% tools\make_version_file.py build\version_info.txt') do set "VER=%%v"
+set "COMMON=--noconfirm --clean --windowed --uac-admin --name NetworkSwitcher --icon app.ico --add-data app.ico;. --collect-data customtkinter --collect-submodules pystray --version-file build\version_info.txt"
+%PY% -m PyInstaller %COMMON% --onedir netswitch.py || (echo  Build failed & pause & exit /b 1)
+%PY% -m PyInstaller %COMMON% --onefile --distpath dist-portable --workpath build-portable netswitch.py || (echo  Build failed & pause & exit /b 1)
 
-echo.
-echo  Done.  EXE: %DEST%\NetworkSwitcher.exe
-echo         Shortcut "Network Switcher" is on your desktop.
+echo [5/5] Installer...
+set "ISCC="
+if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+if defined ISCC (
+  "%ISCC%" /DMyAppVersion=%VER% installer\NetworkSwitcher.iss || (echo  Installer failed & pause & exit /b 1)
+  echo.
+  echo  Done. Run the installer: dist\NetworkSwitcher-Setup-%VER%.exe
+  echo        It installs into Program Files (recommended, safe for "start with Windows").
+) else (
+  echo  Inno Setup 6 not found ^(https://jrsoftware.org/isinfo.php^) - installer skipped.
+  echo  Portable exe: dist-portable\NetworkSwitcher.exe
+)
 pause

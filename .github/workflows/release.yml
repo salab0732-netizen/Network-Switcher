@@ -1,0 +1,41 @@
+name: Release
+
+# النشر يدوي فقط، من الفرع main، بعد تجربة النسخة. يرفض إن كان الإصدار منشوراً (لا --clobber).
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "اكتب yes لتأكيد نشر الإصدار"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'yes'
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: NetworkSwitcher-*
+          merge-multiple: true
+          path: out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.build.outputs.version }}
+        run: |
+          TAG="v$VER"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG منشور مسبقاً — ارفع رقم الإصدار في nsw/__init__.py"; exit 1
+          fi
+          awk -v v="## $VER" '$0 ~ "^## " {p = (index($0, v) == 1)} p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Network Switcher $TAG" > notes.md
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Network Switcher $TAG" --notes-file notes.md \
+            out/NetworkSwitcher-Setup-*.exe out/NetworkSwitcher.exe
